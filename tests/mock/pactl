@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Minimal stateful pactl double. State lives in $MOCK_PA:
+#   sources.tsv  idx<TAB>name<TAB>owner-module   outputs.tsv  idx<TAB>source-idx<TAB>client
+#   sinks.tsv    idx<TAB>name<TAB>owner-module   modules.tsv  id<TAB>name<TAB>args
+#   default_source, next (index counter), calls.log
+set -euo pipefail
+: "${MOCK_PA:?MOCK_PA not set}"
+cd "$MOCK_PA"
+printf '%s\n' "$*" >>calls.log
+
+next() { local n; n=$(<next); echo $((n + 1)) >next; echo "$n"; }
+idx_of() { awk -F'\t' -v n="$1" '$2 == n {print $1; exit}' sources.tsv; }
+fail() { echo "Failure: $*" >&2; exit 1; }
+drop() { # drop <file> <awk condition>
+  awk -F'\t' -v OFS='\t' "!($2)" "$1" >"$1.tmp"; mv "$1.tmp" "$1"
+}
+
+case "$1 ${2:-}" in
+  "list short")
+    case $3 in
+      sources) awk -F'\t' -v OFS='\t' '{print $1, $2, "module-mock.c", "s16le 2ch 48000Hz", "IDLE"}' sources.tsv ;;
+      sinks) awk -F'\t' -v OFS='\t' '{print $1, $2, "module-mock.c", "s16le 2ch 48000Hz", "IDLE"}' sinks.tsv ;;
+      source-outputs) awk -F'\t' -v OFS='\t' '{print $1, $2, $3, "protocol-native.c", "s16le 1ch 48000Hz"}' outputs.tsv ;;
+      modules) cat modules.tsv ;;
+      *) fail "unsupported list $3" ;;
+    esac ;;
+  "get-default-source "*) cat default_source ;;
+  "info "*) echo "Default Source: $(<default_source)" ;;
+  "set-default-source "*)
+    [[ -n $(idx_of "$2") ]] || fail "No such entity"
+    echo "$2" >default_source ;;
+  "move-source-output "*)
+    s=$(idx_of "$3"); [[ -n $s ]] || fail "No such entity"
+    awk -F'\t' '$1 == i {f=1} END {exit !f}' i="$2" outputs.tsv || fail "No such entity"
+    awk -F'\t' -v OFS='\t' -v i="$2" -v s="$s" '$1 == i {$2 = s} {print}' outputs.tsv >o.tmp && mv o.tmp outputs.tsv ;;
+  "load-module module-null-sink")
+    [[ ${MOCK_FAIL_LOAD:-} == null ]] && fail "Module initialization failed"
+    name=$(sed -n 's/.*sink_name=\([^ ]*\).*/\1/p' <<<"$*")
+    id=$(next)
+    printf '%s\t%s\t%s\n' "$id" "$2" "${*:3}" >>modules.tsv
+    printf '%s\t%s\t%s\n' "$(next)" "$name" "$id" >>sinks.tsv
+    printf '%s\t%s\t%s\n' "$(next)" "$name.monitor" "$id" >>sources.tsv
+    echo "$id" ;;
+  "load-module module-remap-source")
+    [[ ${MOCK_FAIL_LOAD:-} == remap ]] && fail "Module initialization failed"
+    name=$(sed -n 's/.*source_name=\([^ ]*\).*/\1/p' <<<"$*")
+    master=$(sed -n 's/.*master=\([^ ]*\).*/\1/p' <<<"$*")
+    [[ -n $(idx_of "$master") ]] || fail "Module initialization failed"
+    id=$(next)
+    printf '%s\t%s\t%s\n' "$id" "$2" "${*:3}" >>modules.tsv
+    printf '%s\t%s\t%s\n' "$(next)" "$name" "$id" >>sources.tsv
+    echo "$id" ;;
+  "unload-module "*)
+    awk -F'\t' '$1 == m {f=1} END {exit !f}' m="$2" modules.tsv || fail "No such entity"
+    # Like the real servers: streams on removed sources fall back to the default source.
+    gone=$(awk -F'\t' -v m="$2" '$3 == m {print $1}' sources.tsv)
+    drop modules.tsv "\$1 == \"$2\""
+    drop sinks.tsv "\$3 == \"$2\""
+    drop sources.tsv "\$3 == \"$2\""
+    def=$(idx_of "$(<default_source)")
+    [[ -z $def ]] && def=$(awk -F'\t' '$2 !~ /\.monitor$/ {print $1; exit}' sources.tsv)
+    for g in $gone; do
+      awk -F'\t' -v OFS='\t' -v g="$g" -v d="${def:-0}" '$2 == g {$2 = d} {print}' outputs.tsv >o.tmp && mv o.tmp outputs.tsv
+    done ;;
+  *) fail "mock pactl: unsupported: $*" ;;
+esac

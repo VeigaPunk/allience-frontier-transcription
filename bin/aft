@@ -1,0 +1,451 @@
+#!/usr/bin/env bash
+# aft — Allience Frontier Transcription
+# Pipe the audio of any media into a virtual microphone (PipeWire / PulseAudio).
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+
+readonly AFT_VERSION=0.1.0
+readonly SINK=aft_sink
+readonly MIC=aft_mic
+readonly MIC_DESC="AFT Microphone"
+
+# Exit codes
+readonly E_OK=0 E_FAIL=1 E_USAGE=2 E_INACTIVE=3 E_PLAYER=4 E_DEPS=5 E_MEDIA=6 E_BUSY=75
+
+prog=${0##*/}
+
+die() { local rc=$1; shift; printf '%s: %s\n' "$prog" "$*" >&2; exit "$rc"; }
+warn() { printf '%s: %s\n' "$prog" "$*" >&2; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$E_DEPS" "missing dependency: $1"; }
+
+usage() {
+  cat <<EOF
+Allience Frontier Transcription (aft) $AFT_VERSION
+Play the audio of any media into a virtual microphone ("$MIC_DESC").
+
+Usage:
+  $prog start <media> [--loop] [--no-move] [--monitor]
+  $prog stop
+  $prog toggle [<media>] [--loop] [--no-move] [--monitor]
+  $prog status [--json]
+  $prog extract <media> [out]
+  $prog devices [--all]
+  $prog --help | --version
+
+<media> is a local file, a direct stream URL, a web page URL (resolved with
+yt-dlp when installed), '-' for stdin, or anything ffmpeg can open.
+
+Options:
+  --loop      repeat the media until 'aft stop'
+  --no-move   do not move running capture streams; only set the default source
+  --monitor   also play the audio on the default output so you can hear it
+
+Config: \${XDG_CONFIG_HOME:-~/.config}/aft/config (KEY=VALUE lines). Keys:
+  AFT_MEDIA, AFT_LOOP, AFT_NO_MOVE, AFT_MONITOR, AFT_NOTIFY, AFT_YTDLP
+Environment variables of the same name override the config file.
+
+Exit codes: 0 ok, 1 failure, 2 usage, 3 not active, 4 player failed,
+            5 missing dependency, 6 media not found, 75 busy (another aft holds the lock)
+EOF
+}
+
+# ---------------------------------------------------------------- config ----
+
+readonly CONFIG_KEYS=" AFT_MEDIA AFT_LOOP AFT_NO_MOVE AFT_MONITOR AFT_NOTIFY AFT_YTDLP "
+
+# Parse KEY=VALUE lines without sourcing; environment always wins.
+load_config() {
+  local file=${AFT_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/aft/config}
+  [[ -r $file ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    [[ -z $line || $line == \#* ]] && continue
+    line=${line#export }
+    [[ $line =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]] || { warn "config: ignoring malformed line: $line"; continue; }
+    key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+    [[ $CONFIG_KEYS == *" $key "* ]] || { warn "config: unknown key $key"; continue; }
+    [[ -n ${!key+x} ]] && continue
+    val=${val%"${val##*[![:space:]]}"}
+    if [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}; fi
+    # shellcheck disable=SC2088 # matching a literal "~/" prefix, not expanding it
+    [[ $val == '~/'* ]] && val=$HOME/${val#'~/'}
+    printf -v "$key" '%s' "$val"
+  done <"$file"
+}
+
+truthy() { [[ ${1,,} =~ ^(1|y|yes|true|on)$ ]]; }
+
+# ----------------------------------------------------------------- state ----
+
+runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+state=${AFT_STATE_DIR:-$runtime/aft}
+lockfile=$runtime/aft.lock
+poll=${AFT_POLL:-1}
+
+notify() {
+  truthy "${AFT_NOTIFY:-1}" || return 0
+  command -v notify-send >/dev/null 2>&1 || return 0
+  notify-send -a aft "AFT" "$1" >/dev/null 2>&1 9>&- || true
+}
+
+lock() { # lock <nonblock|wait>
+  mkdir -p "$runtime"
+  exec 9>"$lockfile"
+  if [[ $1 == wait ]]; then
+    flock -w 30 9 || die "$E_BUSY" "timed out waiting for lock"
+  else
+    flock -n 9 || die "$E_BUSY" "busy: another aft command is running"
+  fi
+}
+
+# Process start time from /proc: (pid, starttime) identifies a process across pid reuse.
+proc_start() {
+  local stat
+  stat=$(<"/proc/$1/stat") 2>/dev/null || return 1
+  stat=${stat##*) }
+  # shellcheck disable=SC2086
+  set -- $stat
+  printf '%s\n' "${20}"
+}
+
+# alive <file>: file holds "pid starttime"; true when that exact process lives.
+alive() {
+  local pid start now
+  [[ -s $1 ]] || return 1
+  read -r pid start <"$1" || return 1
+  [[ $pid =~ ^[0-9]+$ ]] || return 1
+  now=$(proc_start "$pid") || return 1
+  [[ $now == "$start" ]]
+}
+
+record_pid() { printf '%s %s\n' "$1" "$(proc_start "$1" || echo 0)" >"$2"; }
+
+kill_recorded() {
+  local pid start i
+  alive "$1" || return 0
+  read -r pid start <"$1"
+  kill "$pid" 2>/dev/null || return 0
+  for ((i = 0; i < 20; i++)); do alive "$1" || return 0; sleep 0.1; done
+  kill -KILL "$pid" 2>/dev/null || true
+}
+
+# --------------------------------------------------------- audio server ----
+
+sources() { pactl list short sources | awk -F'\t' '{print $1"\t"$2}'; }
+source_exists() { sources | awk -F'\t' -v n="$1" '$2 == n {f=1} END {exit !f}'; }
+ours() { [[ $1 == "$MIC" || $1 == "$SINK.monitor" ]]; }
+
+default_source() {
+  local s
+  s=$(pactl get-default-source 2>/dev/null) ||
+    s=$(pactl info | sed -n 's/^Default Source: //p')
+  printf '%s\n' "$s"
+}
+
+# Our modules, identified by module name + our unique node name (never by a saved id alone).
+our_modules() {
+  pactl list short modules | awk -F'\t' -v sink="$SINK" -v mic="$MIC" '
+    $2 == "module-remap-source" && $3 ~ ("(^| )source_name=" mic "( |$)") {print $1}
+    $2 == "module-null-sink"    && $3 ~ ("(^| )sink_name=" sink "( |$)")  {print $1}'
+}
+
+# capture streams: "<stream index>\t<source name>"
+capture_streams() {
+  local -A name=()
+  local idx n sidx rest
+  while IFS=$'\t' read -r idx n; do name[$idx]=$n; done < <(sources)
+  pactl list short source-outputs | while IFS=$'\t' read -r idx sidx rest; do
+    [[ -n $idx ]] || continue
+    printf '%s\t%s\n' "$idx" "${name[$sidx]:-}"
+  done
+}
+
+# First real (non-monitor, non-aft) source as a fallback default.
+fallback_source() {
+  sources | awk -F'\t' -v mic="$MIC" '$2 != mic && $2 !~ /\.monitor$/ {print $2; exit}'
+}
+
+# ----------------------------------------------------------------- media ----
+
+is_url() { [[ $1 =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]]; }
+
+# Resolve media to something ffmpeg can open; prints the input argument.
+resolve_media() {
+  local m=$1 url mode=${AFT_YTDLP:-auto}
+  if [[ $m == - ]]; then printf 'pipe:0\n'; return; fi
+  if is_url "$m"; then
+    if [[ $mode != never && $m =~ ^https?:// ]] && command -v yt-dlp >/dev/null 2>&1; then
+      if url=$(yt-dlp -q --no-warnings --no-playlist -f 'bestaudio/best' -g -- "$m" 2>/dev/null | head -n 1) && [[ -n $url ]]; then
+        printf '%s\n' "$url"; return
+      fi
+      [[ $mode == always ]] && die "$E_MEDIA" "yt-dlp could not resolve: $m"
+    fi
+    printf '%s\n' "$m"; return
+  fi
+  [[ -e $m ]] || die "$E_MEDIA" "media not found: $m"
+  [[ -r $m ]] || die "$E_MEDIA" "media not readable: $m"
+  printf '%s\n' "$m"
+}
+
+# ------------------------------------------------------------ liveness ----
+
+# active: our modules are loaded AND the recorded player is alive.
+# stale: any leftover (state dir or our modules) without both.
+is_active() {
+  [[ -n $(our_modules) ]] && source_exists "$MIC" && alive "$state/player.pid"
+}
+has_leftovers() { [[ -d $state || -n $(our_modules) ]]; }
+
+# ------------------------------------------------------------- restore ----
+
+# Stop path: kill player/supervisor, restore streams & default by NAME,
+# unload only our modules (verified by name), remove state. Idempotent.
+teardown() {
+  set +e
+  local self_super=${1:-} target cur saved idx src
+  [[ -z $self_super ]] && kill_recorded "$state/supervisor.pid"
+  kill_recorded "$state/player.pid"
+
+  # Where should the default source point after we are gone?
+  saved=$( [[ -s $state/default-source ]] && cat "$state/default-source")
+  target=
+  if [[ -n $saved ]] && ! ours "$saved" && source_exists "$saved"; then
+    target=$saved
+  fi
+  [[ -z $target ]] && target=$(fallback_source)
+
+  cur=$(default_source)
+  if [[ -z $cur ]] || ours "$cur" || ! source_exists "$cur"; then
+    [[ -n $target ]] && pactl set-default-source "$target" >/dev/null 2>&1
+  else
+    target=$cur   # the user picked another default meanwhile; respect it
+  fi
+
+  # Move every stream still on our source back to its saved source name.
+  local -A orig=()
+  if [[ -s $state/streams.tsv ]]; then
+    while IFS=$'\t' read -r idx src; do [[ -n $idx ]] && orig[$idx]=$src; done <"$state/streams.tsv"
+  fi
+  while IFS=$'\t' read -r idx src; do
+    ours "$src" || continue
+    saved=${orig[$idx]:-}
+    if [[ -z $saved ]] || ours "$saved" || ! source_exists "$saved"; then saved=$target; fi
+    [[ -n $saved ]] && pactl move-source-output "$idx" "$saved" >/dev/null 2>&1
+  done < <(capture_streams)
+
+  # Remap source first, then the sink feeding it.
+  local m
+  for m in $(our_modules | sort -rn); do pactl unload-module "$m" >/dev/null 2>&1; done
+  rm -rf "$state"
+  set -e
+}
+
+# ------------------------------------------------------------- commands ----
+
+# EXIT trap while start is half-done: any failure (set -e) rolls everything back.
+# shellcheck disable=SC2329 # invoked via trap
+start_rollback() {
+  local rc=$?
+  trap - EXIT
+  warn "start failed; rolling back"
+  teardown
+  notify "Could not start virtual microphone"
+  exit $((rc ? rc : E_FAIL))
+}
+
+cmd_start() {
+  local media="" loop=${AFT_LOOP:-0} nomove=${AFT_NO_MOVE:-0} monitor=${AFT_MONITOR:-0}
+  while (($#)); do
+    case $1 in
+      --loop) loop=1 ;;
+      --no-move) nomove=1 ;;
+      --monitor) monitor=1 ;;
+      --) shift; [[ $# -gt 0 ]] && media=$1 ;;
+      -?*) die "$E_USAGE" "unknown option: $1" ;;
+      *) [[ -n $media ]] && die "$E_USAGE" "unexpected argument: $1"; media=$1 ;;
+    esac
+    shift
+  done
+  [[ -n $media ]] || media=${AFT_MEDIA:-}
+  [[ -n $media ]] || die "$E_USAGE" "no media given (pass one or set AFT_MEDIA)"
+  need pactl; need ffmpeg
+
+  if is_active; then die "$E_FAIL" "already active (use 'aft stop' or 'aft toggle')"; fi
+  if has_leftovers; then warn "repairing stale state"; teardown; fi
+
+  local input
+  input=$(resolve_media "$media")
+  if [[ $input == pipe:0 ]] && truthy "$loop"; then die "$E_USAGE" "--loop cannot be used with stdin"; fi
+
+  mkdir -p "$state"
+  trap start_rollback EXIT
+
+  default_source >"$state/default-source"
+  capture_streams >"$state/streams.tsv"
+  printf '%s\n' "$media" >"$state/media"
+
+  pactl load-module module-null-sink "sink_name=$SINK" \
+    "sink_properties=device.description=AFT_Sink" >"$state/sink.module"
+  pactl load-module module-remap-source "source_name=$MIC" "master=$SINK.monitor" \
+    "source_properties=device.description='$MIC_DESC'" >"$state/mic.module"
+
+  local -a args=(-hide_banner -loglevel warning)
+  [[ $input == pipe:0 ]] || args+=(-nostdin)
+  truthy "$loop" && args+=(-stream_loop -1)
+  args+=(-re -i "$input" -vn -map '0:a:0' -ac 2 -ar 48000 -f pulse -device "$SINK" "AFT")
+  truthy "$monitor" && args+=(-map '0:a:0' -ac 2 -ar 48000 -f pulse "AFT monitor")
+
+  if [[ $input == pipe:0 ]]; then
+    ffmpeg "${args[@]}" >"$state/player.log" 2>&1 9>&- &
+  else
+    ffmpeg "${args[@]}" </dev/null >"$state/player.log" 2>&1 9>&- &
+  fi
+  record_pid "$!" "$state/player.pid"
+  sleep "${AFT_SETTLE:-0.3}"
+  if ! alive "$state/player.pid"; then
+    trap - EXIT
+    warn "player exited immediately:"; sed 's/^/  /' "$state/player.log" >&2 || true
+    teardown; notify "Could not play: $media"; exit "$E_PLAYER"
+  fi
+
+  pactl set-default-source "$MIC" >/dev/null
+  if ! truthy "$nomove"; then
+    local idx src
+    while IFS=$'\t' read -r idx src; do
+      ours "$src" || pactl move-source-output "$idx" "$MIC" >/dev/null 2>&1 || true
+    done <"$state/streams.tsv"
+  fi
+
+  local session
+  session=$(date +%s%N)-$$
+  printf '%s\n' "$session" >"$state/session"
+  nohup "$self" __supervise "$session" </dev/null >/dev/null 2>&1 9>&- &
+  record_pid "$!" "$state/supervisor.pid"
+  disown
+  trap - EXIT
+  notify "Virtual microphone on"
+  printf 'aft: playing into %s\n' "$MIC"
+}
+
+cmd_stop() {
+  need pactl
+  if ! has_leftovers; then warn "not active"; return "$E_INACTIVE"; fi
+  teardown
+  notify "Microphone restored"
+  printf 'aft: restored\n'
+}
+
+# Background: wait for the player to end, then restore under the lock.
+cmd_supervise() {
+  local session=$1
+  while alive "$state/player.pid"; do sleep "$poll"; done
+  lock wait
+  [[ -s $state/session && $(<"$state/session") == "$session" ]] || exit 0
+  teardown self
+  notify "Media ended; microphone restored"
+}
+
+cmd_status() {
+  local json=0 st media="" player="" def
+  [[ ${1:-} == --json ]] && json=1
+  need pactl
+  if is_active; then st=active; elif has_leftovers; then st=stale; else st=inactive; fi
+  [[ -s $state/media ]] && media=$(<"$state/media")
+  [[ -s $state/player.pid ]] && read -r player _ <"$state/player.pid"
+  def=$(default_source)
+  if ((json)); then
+    printf '{"state":"%s","media":%s,"player_pid":%s,"source":"%s","default_source":%s,"version":"%s"}\n' \
+      "$st" "$(json_str "$media")" "${player:-null}" "$MIC" "$(json_str "$def")" "$AFT_VERSION"
+  else
+    printf 'state:          %s\n' "$st"
+    [[ -n $media ]] && printf 'media:          %s\n' "$media"
+    [[ -n $player && $st == active ]] && printf 'player pid:     %s\n' "$player"
+    printf 'default source: %s\n' "${def:-?}"
+    [[ $st == stale ]] && printf 'hint:           run "aft stop" to repair\n'
+  fi
+  [[ $st == active ]] || return "$E_INACTIVE"
+}
+
+json_str() {
+  local s=$1
+  [[ -z $s ]] && { printf 'null'; return; }
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\n'/\\n}; s=${s//$'\t'/\\t}; s=${s//$'\r'/\\r}
+  printf '"%s"' "$s"
+}
+
+cmd_toggle() {
+  need pactl
+  if is_active; then cmd_stop; else cmd_start "$@"; fi
+}
+
+cmd_devices() {
+  need pactl
+  local all=0 def idx name mark
+  [[ ${1:-} == --all ]] && all=1
+  def=$(default_source)
+  while IFS=$'\t' read -r idx name; do
+    ((all)) || [[ $name != *.monitor ]] || continue
+    mark=' '; [[ $name == "$def" ]] && mark='*'
+    printf '%s %-5s %s%s\n' "$mark" "$idx" "$name" "$( [[ $name == "$MIC" ]] && echo '  (aft)')"
+  done < <(sources)
+}
+
+ext_for_codec() {
+  case $1 in
+    aac | alac) echo m4a ;; mp3) echo mp3 ;; opus) echo opus ;; vorbis) echo ogg ;;
+    flac) echo flac ;; ac3) echo ac3 ;; eac3) echo eac3 ;; pcm_*) echo wav ;; *) echo mka ;;
+  esac
+}
+
+cmd_extract() {
+  (($# >= 1 && $# <= 2)) || die "$E_USAGE" "usage: aft extract <media> [out]"
+  need ffmpeg; need ffprobe
+  local media=$1 out=${2:-} input codec ext stem
+  input=$(resolve_media "$media")
+  codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name \
+    -of default=nw=1:nk=1 "$input" </dev/null 2>/dev/null | head -n 1) || true
+  [[ -n $codec ]] || die "$E_MEDIA" "no audio stream found in: $media"
+  ext=$(ext_for_codec "$codec")
+  if [[ -z $out ]]; then
+    if [[ $media == - ]] || is_url "$media"; then stem=aft-audio; else stem=${media##*/}; stem=${stem%.*}; fi
+    out=$stem.$ext
+  fi
+  [[ -e $out ]] && die "$E_FAIL" "refusing to overwrite: $out"
+  if ffmpeg -nostdin -hide_banner -loglevel quiet -n -i "$input" -vn -map '0:a:0' -c:a copy "$out" </dev/null; then
+    printf '%s\n' "$out"; return
+  fi
+  rm -f -- "$out"
+  out=${out%.*}.opus
+  [[ -e $out ]] && die "$E_FAIL" "refusing to overwrite: $out"
+  warn "stream copy failed for codec '$codec'; re-encoding to Opus"
+  ffmpeg -nostdin -hide_banner -loglevel error -n -i "$input" -vn -map '0:a:0' -c:a libopus -b:a 128k "$out" </dev/null ||
+    die "$E_FAIL" "extraction failed"
+  printf '%s\n' "$out"
+}
+
+# ---------------------------------------------------------------- main ----
+
+self=$(readlink -f "${BASH_SOURCE[0]}")
+
+main() {
+  load_config
+  local cmd=${1:-}
+  (($#)) && shift
+  case $cmd in
+    start) lock nonblock; cmd_start "$@" ;;
+    stop) lock nonblock; cmd_stop ;;
+    toggle) lock nonblock; cmd_toggle "$@" ;;
+    status) cmd_status "$@" ;;
+    extract) cmd_extract "$@" ;;
+    devices) cmd_devices "$@" ;;
+    __supervise) cmd_supervise "$@" ;;
+    -h | --help | help) usage ;;
+    -V | --version | version) printf 'aft %s\n' "$AFT_VERSION" ;;
+    "") usage >&2; exit "$E_USAGE" ;;
+    *) die "$E_USAGE" "unknown command: $cmd (see aft --help)" ;;
+  esac
+}
+
+main "$@"
+exit "$E_OK"

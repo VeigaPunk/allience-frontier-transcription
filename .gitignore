@@ -1,0 +1,16 @@
+# Media never belongs in this repo
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.m4a
+*.mp3
+*.opus
+*.ogg
+*.wav
+*.flac
+*.aac
+# Scratch
+*.log
+*.raw
+/tmp/
