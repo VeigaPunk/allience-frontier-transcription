@@ -163,6 +163,10 @@ tests/run.sh                              # hermetic: mocked pactl/ffmpeg, touch
 AFT_INTEGRATION=1 tests/integration.sh    # real server: plays a tone, records it, asserts non-silence
 ```
 
+## Agent skill
+
+An OMP/Skillshare skill package for agents lives in [`skill/aft/`](skill/aft/SKILL.md) (`@veigapunk/aft`).
+
 ## License
 
 MIT © 2026 VeigaPunk
