@@ -1,3 +1,3 @@
 #!/usr/bin/env bash
-# ffprobe double: every input has one AAC stream.
-echo aac
+# ffprobe double: one audio stream in $MOCK_CODEC (AAC by default); empty means none.
+printf '%s\n' "${MOCK_CODEC-aac}"

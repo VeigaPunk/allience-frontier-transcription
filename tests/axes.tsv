@@ -2,5 +2,11 @@ server_calls_status_inactive	lower	2
 server_calls_start	lower	9
 server_calls_status_active	lower	3
 server_calls_stop	lower	9
-tests	higher	25
+server_calls_toggle_off	lower	9
+server_calls_devices	lower	2
+server_calls_doctor	lower	2
+server_down_raw_error_lines	lower	0
+server_down_wrong_exit_codes	lower	0
+tmp_fallbacks	lower	0
+tests	higher	38
 commands	higher	9

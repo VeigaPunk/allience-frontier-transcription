@@ -36,9 +36,12 @@ aft stop                     # everything goes back the way it was
 ```
 
 Requirements: `bash`, `pactl` (`pulseaudio-utils` / `libpulse`), `ffmpeg`, `flock`
-(`util-linux`). Optional: `yt-dlp` for web pages, `notify-send` for desktop notifications.
+(`util-linux`), and `ffprobe` (ships with `ffmpeg`) for `aft extract`. Optional: `yt-dlp` for web
+pages, `notify-send` for desktop notifications.
 
-Remove it with `./install.sh --uninstall`.
+`./install.sh --check` says whether the installed copy is current (exit 1 if not), `--dry-run` shows
+what an install would do, and `--uninstall` removes it. The installer replaces or removes only a file
+that is `aft`; it refuses anything else at that path.
 
 ## Commands
 
@@ -48,13 +51,16 @@ Remove it with `./install.sh --uninstall`.
 | `aft stop` | Restore every stream and the default source, then remove the virtual devices. It also repairs leftovers from a crash. |
 | `aft toggle [<media>]` | Stop if active, start otherwise. Uses `AFT_MEDIA` when no media is given. Bind this to a key. |
 | `aft pause [--toggle]`, `aft resume` | Pause and continue. Apps keep the mic and hear silence while paused. |
-| `aft doctor` | Check the tools, the ffmpeg build and the audio server, and say what is missing. |
+| `aft doctor [--json]` | Check the tools, the ffmpeg build and the audio server, and say what is missing. |
 | `aft status [--json]` | Report `active`, `inactive` or `stale`. |
-| `aft extract <media> [out]` | Save the audio track. It copies the stream when it can (for example AAC → `.m4a`, Opus → `.opus`) and re-encodes to Opus only when copying fails. |
-| `aft devices [--all]` | List capture sources. `*` marks the default. `--all` includes monitors. |
+| `aft extract <media> [out]` | Save the audio track. It copies the stream when it can (for example AAC → `.m4a`, Opus → `.opus`) and re-encodes to Opus only when copying fails. The file appears under its name only once it is complete, and an existing file is never overwritten. |
+| `aft devices [--all] [--json]` | List capture sources. `*` marks the default. `--all` includes monitors. |
 
 Exit codes: `0` ok, `1` failure, `2` usage, `3` not active, `4` the player failed to start,
-`5` a dependency is missing, `6` media not found, `75` busy (another `aft` holds the lock, for example from key repeat).
+`5` a dependency is missing, `6` media not found, `7` no audio server answers, `75` busy (another `aft`
+holds the lock, for example from key repeat).
+
+An unknown option, a repeated option or an extra argument is a usage error (`2`) and changes nothing.
 
 ## Hotkey
 
@@ -67,7 +73,8 @@ Set the clip the hotkey plays in the config file.
 ## Configuration
 
 `${XDG_CONFIG_HOME:-~/.config}/aft/config` holds plain `KEY=VALUE` lines. `aft` reads the file
-as data; it never sources or executes it. Environment variables override it.
+as data; it never sources or executes it. Environment variables override it. A `#` with a space on
+both sides starts a comment; quote a value that contains one.
 
 ```sh
 AFT_MEDIA=~/Videos/clip.mp4   # default media for `aft toggle`
@@ -154,6 +161,8 @@ media player:
   Make sure the app isn't muted, and that the media actually has an audio track
   (`aft extract file.mp4` reports "no audio stream" otherwise).
 - **Web pages don't play**: install or update `yt-dlp`. Some sites need `yt-dlp` updates.
+- **Exit code 7**: no audio server answers. Check `pactl info`. If the server went away during a
+  session, `aft` keeps its saved state; run `aft stop` once the server is back.
 - **Exit code 75**: another `aft` call is running. Key repeat is dropped on purpose.
 - **Something is still on AFT after a crash**: `aft stop` cleans up modules even without state.
   Verify with `pactl list short modules | grep aft_`.
@@ -162,10 +171,14 @@ media player:
 
 ```sh
 shellcheck bin/aft install.sh tests/*.sh tests/mock/*
-tests/gate.sh                             # all of the below plus the improvement ratchet
-tests/run.sh                              # hermetic: mocked pactl/ffmpeg, touches no audio
-AFT_INTEGRATION=1 tests/integration.sh    # real server: plays a tone, records it, asserts non-silence
+tests/gate.sh       # ShellCheck, the hermetic tests and the improvement ratchet
+tests/run.sh        # hermetic: mocked pactl/ffmpeg, touches no audio (needs jq)
+# Real server: plays a tone, records it, checks the levels and that everything is restored.
+AFT_INTEGRATION=1 tests/private-server.sh tests/integration.sh   # throwaway PipeWire
+AFT_INTEGRATION=1 tests/integration.sh                           # your own session
 ```
+
+Scratch files go to `$TMPDIR`, or to `~/.cache` when it is not set.
 
 ## Improvement loop
 

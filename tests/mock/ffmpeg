@@ -5,6 +5,13 @@ set -euo pipefail
 printf '%s\n' "$*" >>"${MOCK_PA:?}/ffmpeg.log"
 [[ ${MOCK_FFMPEG_FAIL:-0} == 1 ]] && { echo "mock ffmpeg: cannot open input" >&2; exit 1; }
 [[ ${MOCK_FFMPEG_STDIN:-0} == 1 ]] && cat >"$MOCK_PA/stdin"
-# Without the pulse output this is an extraction: create the file and return.
-if [[ " $* " != *" -f pulse "* ]]; then out=${*: -1}; : >"${out#file:}"; exit 0; fi
+# Without the pulse output this is an extraction: write the file, in two steps.
+#   MOCK_EXTRACT_SECONDS=N  time between the steps    MOCK_FAIL_CODEC=copy|libopus|all  fail between them
+if [[ " $* " != *" -f pulse "* ]]; then
+  out=${*: -1} out=${out#file:}
+  printf partial >"$out"
+  [[ -z ${MOCK_EXTRACT_SECONDS:-} ]] || sleep "$MOCK_EXTRACT_SECONDS"
+  [[ ${MOCK_FAIL_CODEC:-} != all && " $* " != *" -c:a ${MOCK_FAIL_CODEC:-none} "* ]] || exit 1
+  printf complete >"$out"; exit 0
+fi
 exec sleep "${MOCK_FFMPEG_SECONDS:-60}"

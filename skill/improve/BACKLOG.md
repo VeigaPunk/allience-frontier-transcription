@@ -9,8 +9,8 @@
 - Shell completions for bash, zsh and fish, generated from `aft --help`.
 - `--loop` together with `--from`. ffmpeg's `-stream_loop` with `-ss` gave a total length that
   does not match "skip only in the first pass", so the pair is refused for now.
-- Run the integration test on PipeWire in CI. It needs WirePlumber with its Bluetooth monitor
-  turned off when there is no logind.
+- Run the integration test on PipeWire in CI: `tests/private-server.sh` starts one without any
+  hardware, but has not been tried on the CI image's older PipeWire.
 
 ## Lessons
 
@@ -21,3 +21,10 @@
 - `parec` buffers about two seconds by default, so a short capture looks empty. Pass
   `--latency-msec=50`.
 - A stopped process does not act on TERM until it gets CONT.
+- `die` inside `$(…)` or a pipeline ends only that subshell. Query the server in the main shell, or a
+  dead server looks like an empty list and exits 0.
+- `pactl info` translates its labels. Parse it with `LC_ALL=C`.
+- The README's config example was never run, and its trailing comments broke `start`. A test now
+  reads the example from the README.
+- An untrapped INT, TERM or HUP runs bash's EXIT trap at once; a trapped one waits for the
+  foreground command.
