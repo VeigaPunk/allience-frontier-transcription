@@ -7,6 +7,10 @@ set -euo pipefail
 : "${MOCK_PA:?MOCK_PA not set}"
 cd "$MOCK_PA"
 printf '%s\n' "$*" >>calls.log
+# A file, not a variable, so that a test can take the server down mid-session.
+if [[ -e down ]]; then
+  printf 'Connection failure: Connection refused\npa_context_connect() failed: Connection refused\n' >&2; exit 1
+fi
 
 next() { local n; n=$(<next); echo $((n + 1)) >next; echo "$n"; }
 idx_of() { awk -F'\t' -v n="$1" '$2 == n {print $1; exit}' sources.tsv; }
@@ -25,7 +29,9 @@ case "$1 ${2:-}" in
       *) fail "unsupported list $3" ;;
     esac ;;
   "get-default-source "*) cat default_source ;;
-  "info "*) echo "Server Name: mock"; echo "Default Source: $(<default_source)" ;;
+  "info "*) # real pactl translates its labels
+    if [[ ${LC_ALL:-} == C ]]; then echo "Server Name: mock"; echo "Default Source: $(<default_source)"
+    else echo "Nome do servidor: mock"; echo "Fonte padrão: $(<default_source)"; fi ;;
   "set-default-source "*)
     [[ -n $(idx_of "$2") ]] || fail "No such entity"
     echo "$2" >default_source ;;

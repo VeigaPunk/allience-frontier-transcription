@@ -16,8 +16,8 @@ Each round leaves a better tool and a better loop for the next round.
 4. **Change** `bin/aft`, its help text, `README.md` and `skill/aft/SKILL.md` together.
 5. **Gate** with `tests/gate.sh`. Drop any move that makes an axis worse. If one got better, run
    `tests/gate.sh --update`. Never edit `tests/axes.tsv` by hand.
-6. **Prove it on a real server** with `AFT_INTEGRATION=1 tests/integration.sh`, in a container or
-   a private `XDG_RUNTIME_DIR`. Do not run it on someone's live desktop without asking.
+6. **Prove it on a real server** with `AFT_INTEGRATION=1 tests/private-server.sh tests/integration.sh`,
+   which starts a throwaway PipeWire. Do not run the test on someone's live desktop without asking.
 7. **Improve the loop.** If a bug got past the gate, add the test or axis that would have caught
    it. Then update `BACKLOG.md`: remove what is done, add what you noticed, record the lesson.
 8. **Open a pull request.** CI runs the same gate against the axes on `main`. Merging needs the

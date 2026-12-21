@@ -40,7 +40,7 @@ command -v aft || ls -l ~/.local/bin/aft
 aft --version                 # -> aft 0.2.0
 command -v bash pactl ffmpeg ffprobe flock yt-dlp notify-send
 pactl info >/dev/null         # confirms PulseAudio or PipeWire pipewire-pulse is reachable
-aft status; echo $?           # 0=active, 3=inactive/stale, 5=pactl missing
+aft status; echo $?           # 0=active, 3=inactive/stale, 5=pactl missing, 7=no server
 ```
 
 Required: `bash`, `pactl`, `ffmpeg`, `flock` (`util-linux`); `ffprobe` is required for
@@ -65,9 +65,12 @@ git clone https://github.com/VeigaPunk/allience-frontier-transcription
 cd allience-frontier-transcription
 ./install.sh                       # installs ~/.local/bin/aft
 # PREFIX=/usr/local ./install.sh   # system-wide -> /usr/local/bin/aft
+# ./install.sh --check             # 0 = installed copy is current, 1 = missing, outdated or foreign
+# ./install.sh --dry-run           # shows what would happen (also with --uninstall)
 # ./install.sh --uninstall         # removes the binary, keeps config
 ```
 
+The installer refuses (exit 1) to replace or remove a file at that path that is not `aft`.
 The repo checkout also works directly as `./bin/aft ...` without installing.
 
 ## Commands
@@ -78,10 +81,10 @@ aft stop
 aft toggle [<media>] [same options]
 aft pause [--toggle]
 aft resume
-aft doctor
+aft doctor [--json]
 aft status [--json]
 aft extract <media> [out]
-aft devices [--all]
+aft devices [--all] [--json]
 aft --help | --version
 ```
 
@@ -100,9 +103,10 @@ streams to it, and starts a supervisor that restores everything when the media e
 - `--from T`: start at seconds or `[HH:]MM:SS`; exits 2 together with `--loop`.
 - `--volume V`: a factor (`0.5`) or decibels (`-6dB`); `AFT_VOLUME` sets the default.
 - `--speed N`: 0.5 to 4, pitch kept.
-- Flags may appear before or after `<media>`; `--` ends option parsing. Only one media argument.
+- Flags may appear before or after `<media>`, each at most once; `--` ends option parsing. Only one
+  media argument.
 - Refuses to start if already active (exit 1); stale leftovers from a crash are repaired
-  automatically first.
+  automatically first, once the media has been found.
 - If `ffmpeg` exits within the settle window (`AFT_SETTLE`, default 0.3 s), prints
   `player exited immediately` plus the player log, rolls back, and exits 4.
 - Success prints `aft: playing into aft_mic`.
@@ -121,12 +125,14 @@ or modules are missing; idempotent apart from exit code 3 when nothing is active
    `source_name=aft_mic`; other modules are untouched.
 5. Removes state and prints `aft: restored`.
 
-Reports `aft: not active` and exits 3 when there is nothing to restore.
+Reports `aft: not active` and exits 3 when there is nothing to restore. When no server answers it
+exits 7 and changes nothing; the saved state stays, so run it again once the server is back.
 
 ### toggle
 
 Stops if active; otherwise starts, forwarding media/options to `start` and using `AFT_MEDIA`
-when no media is given. Intended for a keybinding (e.g. Pause):
+when no media is given. A bad option or extra argument exits 2 either way and leaves a running
+session alone. Intended for a keybinding (e.g. Pause):
 
 - **Hyprland**: `bind = , Pause, exec, aft toggle` (snippet: `integrations/hyprland.conf`)
 - **Sway**: `bindsym Pause exec aft toggle` (`integrations/sway.conf`)
@@ -144,7 +150,9 @@ suits one hotkey. Exit 3 when nothing is active. `stop` works while paused.
 ### doctor
 
 Read-only check of tools, ffmpeg's pulse output, the server and stale state. Exits 0 when healthy,
-5 when a required tool is missing, 1 for no server or stale state. Run it first when something fails.
+5 when a required tool is missing, 7 for no server, 1 for stale state. Run it first when something
+fails. `--json` prints one line: `healthy` (boolean), `checks` (list of `result`: `ok`, `note` or
+`fail`, and `text`) and `version`, with the same exit codes.
 
 ### status
 
@@ -166,8 +174,10 @@ audio server):
 
 - Stream-copies when possible; extension follows codec (`aac`/`alac`→`.m4a`, `mp3`, `opus`,
   `vorbis`→`.ogg`, `flac`, `ac3`, `eac3`, `pcm_*`→`.wav`, else `.mka`).
-- If copy fails, deletes the partial file and re-encodes to Opus (`-c:a libopus -b:a 128k`) at
-  `<out-without-ext>.opus`.
+- If copy fails, re-encodes to Opus (`-c:a libopus -b:a 128k`) at `<out-without-ext>.opus`.
+- Writes to a hidden `.aft-<pid>.<ext>` in the output directory and renames it when complete, so the
+  output is never partial. Only `kill -9` can leave the hidden file behind; it is safe to delete.
+- Stdin is spooled to `$TMPDIR`, or to the output directory when that is not set.
 - An `out` without an extension gets the one that fits the codec.
 - Default output is `<stem>.<ext>` from the media filename (or `aft-audio.<ext>` for URLs and
   `-`); prints the written path.
@@ -177,13 +187,15 @@ audio server):
 ### devices
 
 Lists capture sources as `<mark> <index> <name>`, `*` marking the current default and
-`(aft)` appended to `aft_mic`. `.monitor` sources are hidden unless `--all` is passed.
+`(aft)` appended to `aft_mic`. `.monitor` sources are hidden unless `--all` is passed. `--json` prints
+one line with `default_source`, `sources` (list of `index`, `name`, `default`) and `version`.
 
 ## Configuration and environment
 
 Config file: `${XDG_CONFIG_HOME:-~/.config}/aft/config` (override path with `AFT_CONFIG`).
-Plain `KEY=VALUE` lines, read as data — never sourced. Comments (`#`), optional `export `
-prefix, surrounding quotes, and a leading `~/` in values are supported; unknown keys and
+Plain `KEY=VALUE` lines, read as data — never sourced. Comments (a line starting with `#`, or ` # `
+after a value; quote a value that contains ` # `), optional `export ` prefix, surrounding quotes, and
+a leading `~/` in values are supported; unknown keys, repeated keys (the first one counts) and
 malformed lines warn and are ignored. Environment variables override the config file.
 
 | Key | Meaning |
@@ -207,12 +219,13 @@ Runtime paths and advanced variables: state lives in `${AFT_STATE_DIR:-${XDG_RUN
 | Code | Meaning |
 | --- | --- |
 | 0 | Success (`--help`, `--version`, active `status`, started/stopped/toggled, extract, devices) |
-| 1 | Failure: already active, module/player failure rollback, `extract` refusing to overwrite or extraction failed |
-| 2 | Usage: unknown command/option, no media and no `AFT_MEDIA`, extra arguments, `--loop` with stdin, bad `extract` arity |
+| 1 | Failure: already active, module failure rollback, stale state in `doctor`, `extract` refusing to overwrite or extraction failed |
+| 2 | Usage: unknown command/option, repeated option, bad option value, no media and no `AFT_MEDIA`, extra arguments, `--loop` with stdin or `--from`, bad `extract` arity. Nothing was changed |
 | 3 | Not active: `status` inactive or stale, `stop` with nothing to restore |
 | 4 | Player failed to start (ffmpeg exited immediately; rollback already done) |
-| 5 | Missing dependency (`pactl`, `ffmpeg`, `ffprobe`) |
+| 5 | Missing dependency (`pactl`, `ffmpeg`, `ffprobe`, `flock`) |
 | 6 | Media problem: file missing/unreadable, `yt-dlp` resolve failed under `AFT_YTDLP=always`, no audio stream in `extract` |
+| 7 | No PipeWire or PulseAudio server answers: one line on stderr, nothing on stdout (`doctor` still prints its report) |
 | 75 | Busy: another `start`/`stop`/`toggle` holds the lock (e.g. key repeat, concurrent call) or supervisor waited 30 s |
 
 ## Safe workflows and verification
@@ -243,7 +256,8 @@ the command and confirm the media has an audio track (`aft extract <media> <scra
 ## Pitfalls and limits
 
 - Linux only, and needs a reachable PulseAudio or PipeWire-Pulse server; a missing `pactl`
-  or server fails with 5 or 1.
+  fails with 5, an unreachable server with 7. `pause` and `resume` with nothing playing exit 3
+  without asking the server, and `extract` never needs it.
 - `--loop` cannot be combined with stdin (`-`) — exit 2.
 - `--no-move` only changes the default source; apps already capturing stay on their old device
   until they reopen/refresh devices or the user selects **AFT Microphone**.
@@ -264,7 +278,8 @@ the command and confirm the media has an audio track (`aft extract <media> <scra
   the read-only commands and `extract` do not.
 - Do not run `start`/`stop`/`toggle` on a live machine merely to test: they change the default
   source and reroute running capture streams. Hermetic tests use mocked tools:
-  `tests/run.sh`; real-server test: `AFT_INTEGRATION=1 tests/integration.sh`.
+  `tests/run.sh`; real-server test on a throwaway PipeWire:
+  `AFT_INTEGRATION=1 tests/private-server.sh tests/integration.sh`.
 - `stop` takes the lock non-blocking; the background supervisor waits up to 30 s for the lock
   when media ends naturally, so a concurrent `start`/`stop`/`toggle` during that restore may
   return 75.

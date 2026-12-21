@@ -10,7 +10,9 @@ cd "$root"
 floor=tests/axes.tsv
 case ${1:-} in "" | --update) ;; *) echo "usage: tests/gate.sh [--update]" >&2; exit 2 ;; esac
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/aft-gate.XXXXXX")
+tmp=${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}}
+mkdir -p "$tmp"
+work=$(mktemp -d "$tmp/aft-gate.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 shellcheck bin/aft install.sh tests/*.sh tests/mock/*
@@ -36,6 +38,22 @@ axis server_calls_status_inactive lower "$(calls status)"
 axis server_calls_start lower "$(calls start "$work/clip.wav")"
 axis server_calls_status_active lower "$(calls status)"
 axis server_calls_stop lower "$(calls stop)"
+bin/aft start "$work/clip.wav" >/dev/null 2>&1
+axis server_calls_toggle_off lower "$(calls toggle)"
+axis server_calls_devices lower "$(calls devices)"
+axis server_calls_doctor lower "$(calls doctor)"
+: >"$MOCK_PA/down"
+leak=0 wrong=0
+for cmd in status devices stop "start $work/clip.wav"; do
+  # shellcheck disable=SC2086 # split into words on purpose
+  err=$(bin/aft $cmd 2>&1 >/dev/null) && code=0 || code=$?
+  leak=$((leak + $(grep -vc '^aft: ' <<<"$err" || true)))
+  ((code == 7)) || wrong=$((wrong + 1))
+done
+rm "$MOCK_PA/down"
+axis server_down_raw_error_lines lower "$leak"
+axis server_down_wrong_exit_codes lower "$wrong"
+axis tmp_fallbacks lower "$(cat bin/aft install.sh tests/*.sh | grep -cF "TMPDIR:-/""tmp" || true)"
 axis tests higher "$(grep -c '^ok' "$work/tests.log")"
 axis commands higher "$(bin/aft --help | grep -c '^  aft [a-z]')"
 
