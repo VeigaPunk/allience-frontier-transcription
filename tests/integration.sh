@@ -2,6 +2,8 @@
 # Real audio server test. Loads modules and moves streams on YOUR session:
 # it only runs when AFT_INTEGRATION=1.
 #   AFT_INTEGRATION=1 tests/integration.sh
+# For a throwaway server, run it through tests/private-server.sh:
+#   AFT_INTEGRATION=1 tests/private-server.sh tests/integration.sh
 set -euo pipefail
 
 if [[ ${AFT_INTEGRATION:-0} != 1 ]]; then
@@ -11,8 +13,11 @@ fi
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 aft=$here/../bin/aft
-work=$(mktemp -d "${TMPDIR:-/tmp}/aft-integration.XXXXXX")
-trap '"$aft" stop >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+tmp=${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}}
+mkdir -p "$tmp"
+work=$(mktemp -d "$tmp/aft-integration.XXXXXX")
+cap_pid=
+trap '"$aft" stop >/dev/null 2>&1 || true; [[ -n ${cap_pid:-} ]] && kill "$cap_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
 export AFT_NOTIFY=0
 
 for dep in pactl ffmpeg; do command -v "$dep" >/dev/null || { echo "missing $dep" >&2; exit 5; }; done
@@ -66,6 +71,48 @@ fi
 sleep 1
 "$aft" status >/dev/null || { echo "FAIL: stdin playback died" >&2; exit 1; }
 "$aft" stop
+
+# Live capture stream: start moves it to aft_mic, stop puts it back.
+if command -v parec >/dev/null; then
+  source_index() { pactl list short sources | awk -F'\t' -v n="$1" '$2 == n {print $1; exit}'; }
+  stream_index() { pactl list short source-outputs | awk -F'\t' -v s="$1" '$1 == s {print $2; exit}'; }
+  before_idx=$(source_index "$before")
+  [[ -n $before_idx ]] || { echo "FAIL: default source $before not listed" >&2; exit 1; }
+  old=$(pactl list short source-outputs | cut -f1 | tr '\n' ' ')
+  parec -d "$before" --raw >/dev/null 2>&1 &
+  cap_pid=$!
+  stream=
+  for _ in {1..50}; do
+    stream=$(pactl list short source-outputs | awk -F'\t' -v old="$old" '
+      BEGIN { n = split(old, a, " "); for (i = 1; i <= n; i++) seen[a[i]] = 1 }
+      !($1 in seen) { print $1; exit }')
+    [[ -n $stream ]] && break
+    sleep 0.1
+  done
+  [[ -n $stream ]] || { echo "FAIL: parec stream did not appear" >&2; exit 1; }
+  [[ $(stream_index "$stream") == "$before_idx" ]] ||
+    { echo "FAIL: capture stream not on source $before" >&2; exit 1; }
+  "$aft" start "$work/tone.wav"
+  mic_idx=$(source_index aft_mic)
+  [[ -n $mic_idx && $(stream_index "$stream") == "$mic_idx" ]] ||
+    { echo "FAIL: capture stream not moved to aft_mic" >&2; exit 1; }
+  "$aft" stop
+  [[ $(stream_index "$stream") == "$before_idx" ]] ||
+    { echo "FAIL: capture stream not restored to $before" >&2; exit 1; }
+  kill "$cap_pid" 2>/dev/null || true
+  wait "$cap_pid" 2>/dev/null || true
+  cap_pid=
+fi
+
+if command -v ffprobe >/dev/null; then
+  "$aft" extract "$work/tone.wav" "$work/copy.wav" >/dev/null
+  ffprobe -v error -select_streams a:0 -show_entries stream=codec_name \
+    -of default=nw=1:nk=1 "$work/copy.wav" | grep -q . ||
+    { echo "FAIL: extract produced no audio stream" >&2; exit 1; }
+fi
+
+"$aft" doctor >/dev/null || { echo "FAIL: doctor exited nonzero" >&2; exit 1; }
+
 [[ $(pactl get-default-source) == "$before" ]] || { echo "FAIL: default source not restored" >&2; exit 1; }
 pactl list short modules | grep -Eq 'sink_name=aft_sink|source_name=aft_mic' && { echo "FAIL: modules left loaded" >&2; exit 1; }
 echo "ok - integration"
