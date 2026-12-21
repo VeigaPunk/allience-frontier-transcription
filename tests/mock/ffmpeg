@@ -3,4 +3,7 @@
 set -euo pipefail
 printf '%s\n' "$*" >>"${MOCK_PA:?}/ffmpeg.log"
 [[ ${MOCK_FFMPEG_FAIL:-0} == 1 ]] && { echo "mock ffmpeg: cannot open input" >&2; exit 1; }
+[[ ${MOCK_FFMPEG_STDIN:-0} == 1 ]] && cat >"$MOCK_PA/stdin"
+# Without the pulse output this is an extraction: create the file and return.
+if [[ " $* " != *" -f pulse "* ]]; then out=${*: -1}; : >"${out#file:}"; exit 0; fi
 exec sleep "${MOCK_FFMPEG_SECONDS:-60}"

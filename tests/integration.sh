@@ -28,7 +28,7 @@ ffmpeg -nostdin -loglevel error -f lavfi -i 'sine=frequency=440:duration=6' -ac 
 
 # Witness: record 2 s from aft_mic.
 if command -v parec >/dev/null; then
-  timeout 2 parec -d aft_mic --format=s16le --rate=48000 --channels=2 --raw >"$work/cap.raw" || true
+  timeout 2 parec -d aft_mic --latency-msec=50 --format=s16le --rate=48000 --channels=2 --raw >"$work/cap.raw" || true
 elif command -v pw-record >/dev/null; then
   timeout 2 pw-record --target aft_mic --format s16 --rate 48000 --channels 2 "$work/cap.wav" || true
   ffmpeg -nostdin -loglevel error -i "$work/cap.wav" -f s16le "$work/cap.raw"
@@ -43,6 +43,12 @@ if [[ -z $peak ]] || ! awk -v p="$peak" 'BEGIN {exit !(p > -30)}'; then
   echo "FAIL: capture is silent" >&2; exit 1
 fi
 
+"$aft" stop
+
+# Same tone through stdin: the player must really receive the pipe.
+"$aft" start - --no-move <"$work/tone.wav"
+sleep 1
+"$aft" status >/dev/null || { echo "FAIL: stdin playback died" >&2; exit 1; }
 "$aft" stop
 [[ $(pactl get-default-source) == "$before" ]] || { echo "FAIL: default source not restored" >&2; exit 1; }
 pactl list short modules | grep -Eq 'sink_name=aft_sink|source_name=aft_mic' && { echo "FAIL: modules left loaded" >&2; exit 1; }

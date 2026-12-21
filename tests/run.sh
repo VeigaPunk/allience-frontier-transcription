@@ -7,14 +7,14 @@ aft=$here/../bin/aft
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/aft-tests.XXXXXX")
 trap 'pkill -f "$scratch" 2>/dev/null; rm -rf "$scratch"' EXIT
 
-pass=0 fail=0 current=""
+current=""
 
 setup() {
   local t=$scratch/$1
   mkdir -p "$t/pa" "$t/run" "$t/cfg/aft"
   export MOCK_PA=$t/pa XDG_RUNTIME_DIR=$t/run XDG_CONFIG_HOME=$t/cfg
-  export PATH=$here/mock:$ORIG_PATH AFT_NOTIFY=0 AFT_POLL=0.1 AFT_SETTLE=0.2
-  unset AFT_MEDIA AFT_LOOP AFT_NO_MOVE AFT_MONITOR MOCK_FFMPEG_SECONDS MOCK_FFMPEG_FAIL MOCK_FAIL_LOAD
+  export PATH=$here/mock:$ORIG_PATH AFT_NOTIFY=0 AFT_SETTLE=0.2
+  unset AFT_MEDIA AFT_LOOP AFT_NO_MOVE AFT_MONITOR MOCK_FFMPEG_SECONDS MOCK_FFMPEG_FAIL MOCK_FAIL_LOAD MOCK_FFMPEG_STDIN
   printf '1\talsa_input.usb-mic\t-\n2\talsa_output.speakers.monitor\t-\n251\tbluez_input.dualsense\t-\n' >"$MOCK_PA/sources.tsv"
   printf '3\talsa_output.speakers\t-\n' >"$MOCK_PA/sinks.tsv"
   printf '10\t1\tchromium\n11\t251\tdiscord\n' >"$MOCK_PA/outputs.tsv"
@@ -50,7 +50,7 @@ run_test() {
   setup "$1"
   "$1"
   "$aft" stop >/dev/null 2>&1 || true
-  if ((failed)); then fail=$((fail + 1)); echo "not ok - $1"; else pass=$((pass + 1)); echo "ok - $1"; fi
+  if ((failed)); then echo "not ok - $1"; else echo "ok - $1"; fi
 }
 
 # tests -----------------------------------------------------------------
@@ -209,7 +209,44 @@ test_stdin_and_url_inputs() {
   check "ffmpeg got url" grep -q -- '-i https://example.invalid/a.mp3' "$MOCK_PA/ffmpeg.log"
 }
 
+test_stdin_reaches_player() {
+  export MOCK_FFMPEG_STDIN=1
+  echo payload | "$aft" start - >/dev/null 2>&1
+  check "player read the pipe" eq "$(cat "$MOCK_PA/stdin")" payload
+}
+
+test_local_file_with_colon() {
+  local odd="$scratch/$current/talk: part 1.m4a"; : >"$odd"
+  check "starts" eq "$(run_rc "$aft" start "$odd")" 0
+  check "explicit file protocol" grep -qF -- "-i file:$odd" "$MOCK_PA/ffmpeg.log"
+}
+
+test_mic_description_quoting() {
+  # PulseAudio only accepts a value containing spaces when the whole value is quoted.
+  "$aft" start "$media" >/dev/null 2>&1
+  check "whole value quoted" grep -qF "source_properties='device.description=\"AFT Microphone\"'" "$MOCK_PA/modules.tsv"
+}
+
+test_restores_when_player_is_killed() {
+  "$aft" start "$media" >/dev/null 2>&1
+  kill -KILL "$(player_pid)"
+  check "supervisor restored" wait_gone "$(statedir)"
+  check "default restored" eq "$(default_src)" alsa_input.usb-mic
+}
+
+test_extract() {
+  cd "$scratch/$current" || return
+  mkdir a.b
+  check "extension added, directory kept" eq "$("$aft" extract "$media" a.b/voice 2>/dev/null)" a.b/voice.m4a
+  check "stdin" eq "$(echo x | "$aft" extract - 2>/dev/null)" aft-audio.m4a
+  check "refuses to overwrite" eq "$(run_rc "$aft" extract "$media" a.b/voice.m4a)" 1
+  cd "$here" || return
+}
+
 test_cli_basics() {
+  check "start -- without media" eq "$(run_rc "$aft" start --)" 2
+  check "two media" eq "$(run_rc "$aft" start "$media" -- "$media")" 2
+  check "status bad option" eq "$(run_rc "$aft" status --jsno)" 2
   check "--help" eq "$(run_rc "$aft" --help)" 0
   check "--version" grep -q '^aft ' <<<"$("$aft" --version)"
   check "unknown command" eq "$(run_rc "$aft" bogus)" 2
@@ -217,9 +254,15 @@ test_cli_basics() {
 }
 
 ORIG_PATH=$PATH
-for t in $(declare -F | awk '$3 ~ /^test_/ {print $3}'); do
-  [[ -n ${1:-} && $t != *"$1"* ]] && continue
-  run_test "$t"
+# Each test has its own scratch directory, so they run in parallel, one subshell each.
+mkdir "$scratch/results"
+mapfile -t tests < <(declare -F | awk '$3 ~ /^test_/ {print $3}' | grep -F -- "${1:-}")
+for t in "${tests[@]}"; do
+  while (($(jobs -rp | wc -l) >= ${JOBS:-4})); do wait -n; done
+  (trap - EXIT; run_test "$t") >"$scratch/results/$t" 2>&1 &
 done
-echo "# $pass passed, $fail failed"
-((fail == 0))
+wait
+for t in "${tests[@]}"; do cat "$scratch/results/$t"; done
+fail=$(cat "$scratch"/results/* | grep -c '^not ok')
+echo "# $((${#tests[@]} - fail)) passed, $fail failed"
+((${#tests[@]} > 0 && fail == 0))

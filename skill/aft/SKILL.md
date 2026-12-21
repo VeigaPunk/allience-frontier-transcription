@@ -152,6 +152,7 @@ audio server):
   `vorbis`→`.ogg`, `flac`, `ac3`, `eac3`, `pcm_*`→`.wav`, else `.mka`).
 - If copy fails, deletes the partial file and re-encodes to Opus (`-c:a libopus -b:a 128k`) at
   `<out-without-ext>.opus`.
+- An `out` without an extension gets the one that fits the codec.
 - Default output is `<stem>.<ext>` from the media filename (or `aft-audio.<ext>` for URLs and
   `-`); prints the written path.
 - Refuses to overwrite an existing file (exit 1). Missing audio stream exits 6. With one
@@ -182,8 +183,7 @@ Truthy values: `1`, `y`, `yes`, `true`, `on` (case-insensitive).
 
 Runtime paths and advanced variables: state lives in `${AFT_STATE_DIR:-${XDG_RUNTIME_DIR:-/run/user/$UID}/aft}`
 (cleared on logout), lock at `${XDG_RUNTIME_DIR:-/run/user/$UID}/aft.lock`, player output in
-`$state/player.log`. `AFT_POLL` (default `1` s) is the supervisor poll interval; `AFT_SETTLE`
-(default `0.3` s) is the post-spawn player check delay.
+`$state/player.log`. `AFT_SETTLE` (default `0.3` s) is the post-spawn player check delay.
 
 ## Exit codes
 

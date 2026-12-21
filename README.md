@@ -96,8 +96,8 @@ flowchart LR
    sources (Chromium, Discord, …) still list it as **AFT Microphone**.
 3. `ffmpeg` plays the media in real time into `aft_sink`. `aft_mic` becomes the default source and
    running capture streams move to it.
-4. A small supervisor process waits for the player to finish. When the media ends, it restores
-   everything on its own. It takes the lock only for that brief restore, so the hotkey keeps
+4. A small supervisor process sleeps until the player exits (it blocks on a pipe the player holds
+   open, so it never polls). When the media ends, it restores everything on its own at once. It takes the lock only for that brief restore, so the hotkey keeps
    working during playback.
 5. `stop` (or the supervisor):
    - moves each stream still on `aft_mic` back to its saved source name, or to the current
