@@ -14,7 +14,7 @@ setup() {
   mkdir -p "$t/pa" "$t/run" "$t/cfg/aft"
   export MOCK_PA=$t/pa XDG_RUNTIME_DIR=$t/run XDG_CONFIG_HOME=$t/cfg
   export PATH=$here/mock:$ORIG_PATH AFT_NOTIFY=0 AFT_SETTLE=0.2
-  unset AFT_MEDIA AFT_LOOP AFT_NO_MOVE AFT_MONITOR MOCK_FFMPEG_SECONDS MOCK_FFMPEG_FAIL MOCK_FAIL_LOAD MOCK_FFMPEG_STDIN
+  unset AFT_VOLUME AFT_MEDIA AFT_LOOP AFT_NO_MOVE AFT_MONITOR MOCK_FFMPEG_SECONDS MOCK_FFMPEG_FAIL MOCK_FAIL_LOAD MOCK_FFMPEG_STDIN
   printf '1\talsa_input.usb-mic\t-\n2\talsa_output.speakers.monitor\t-\n251\tbluez_input.dualsense\t-\n' >"$MOCK_PA/sources.tsv"
   printf '3\talsa_output.speakers\t-\n' >"$MOCK_PA/sinks.tsv"
   printf '10\t1\tchromium\n11\t251\tdiscord\n' >"$MOCK_PA/outputs.tsv"
@@ -241,6 +241,43 @@ test_extract() {
   check "stdin" eq "$(echo x | "$aft" extract - 2>/dev/null)" aft-audio.m4a
   check "refuses to overwrite" eq "$(run_rc "$aft" extract "$media" a.b/voice.m4a)" 1
   cd "$here" || return
+}
+
+test_pause_resume() {
+  check "pause when inactive" eq "$(run_rc "$aft" pause)" 3
+  "$aft" start "$media" >/dev/null 2>&1
+  check "pause" eq "$(run_rc "$aft" pause)" 0
+  check "reported" grep -q '"state":"active","paused":true' <<<"$("$aft" status --json)"
+  check "mic kept" eq "$(default_src)" aft_mic
+  check "resume" eq "$(run_rc "$aft" resume)" 0
+  check "playing" grep -q '"paused":false' <<<"$("$aft" status --json)"
+  check "toggle pauses" eq "$("$aft" pause --toggle)" "aft: paused"
+  check "toggle resumes" eq "$("$aft" pause --toggle)" "aft: playing"
+  "$aft" pause >/dev/null 2>&1
+  local pid; pid=$(player_pid)
+  check "stop while paused" eq "$(run_rc "$aft" stop)" 0
+  check "paused player gone" eq "$(awk '$3 !~ /[ZX]/ {print "alive"}' "/proc/$pid/stat" 2>/dev/null)" ""
+  check "restored" eq "$(default_src)" alsa_input.usb-mic
+}
+
+test_playback_options() {
+  check "start" eq "$(run_rc "$aft" start "$media" --from 1:30 --volume -6dB --speed 1.5 --monitor)" 0
+  check "seek and rate" grep -q -- '-ss 1:30 -readrate 1.5 -i' "$MOCK_PA/ffmpeg.log"
+  check "filters on both outputs" eq "$(grep -o -- '-af volume=-6dB,atempo=1.5' "$MOCK_PA/ffmpeg.log" | wc -l | tr -d ' ')" 2
+  "$aft" stop >/dev/null 2>&1
+  local bad
+  for bad in "--from x" "--volume loud" "--speed 9" "--speed" "--from 5 --loop"; do
+    # shellcheck disable=SC2086 # split into words on purpose
+    check "rejects $bad" eq "$(run_rc "$aft" start "$media" $bad)" 2
+  done
+  check "volume cannot inject a filter" eq "$(AFT_VOLUME='1,anull' run_rc "$aft" start "$media")" 2
+}
+
+test_doctor() {
+  check "healthy" eq "$(run_rc "$aft" doctor)" 0
+  "$aft" start "$media" >/dev/null 2>&1
+  kill -KILL "$(super_pid)" "$(player_pid)"; sleep 0.2
+  check "stale" eq "$(run_rc "$aft" doctor)" 1
 }
 
 test_cli_basics() {

@@ -1,0 +1,6 @@
+server_calls_status_inactive	lower	2
+server_calls_start	lower	9
+server_calls_status_active	lower	3
+server_calls_stop	lower	9
+tests	higher	25
+commands	higher	9

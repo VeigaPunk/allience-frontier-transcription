@@ -25,7 +25,7 @@ case "$1 ${2:-}" in
       *) fail "unsupported list $3" ;;
     esac ;;
   "get-default-source "*) cat default_source ;;
-  "info "*) echo "Default Source: $(<default_source)" ;;
+  "info "*) echo "Server Name: mock"; echo "Default Source: $(<default_source)" ;;
   "set-default-source "*)
     [[ -n $(idx_of "$2") ]] || fail "No such entity"
     echo "$2" >default_source ;;

@@ -13,12 +13,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the gate compares with the axes on main
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y shellcheck jq
-      - name: ShellCheck
-        run: shellcheck bin/aft install.sh tests/*.sh tests/mock/*
-      - name: Hermetic tests
-        run: tests/run.sh
+      - name: Gate (ShellCheck, hermetic tests, axes)
+        run: tests/gate.sh
       - name: CLI smoke
         run: bin/aft --help && bin/aft --version
 
