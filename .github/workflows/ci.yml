@@ -2,7 +2,11 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -17,3 +21,20 @@ jobs:
         run: tests/run.sh
       - name: CLI smoke
         run: bin/aft --help && bin/aft --version
+
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install a PulseAudio server and ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y pulseaudio pulseaudio-utils ffmpeg
+      - name: Play, record and restore on a real server
+        run: |
+          export XDG_RUNTIME_DIR=$RUNNER_TEMP/runtime
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          pulseaudio -n --daemonize=yes --exit-idle-time=-1 \
+            -L module-native-protocol-unix \
+            -L "module-null-sink sink_name=speakers" \
+            -L "module-null-source source_name=mic"
+          pactl set-default-source mic
+          AFT_INTEGRATION=1 tests/integration.sh
