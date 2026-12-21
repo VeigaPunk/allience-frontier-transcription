@@ -44,9 +44,11 @@ Remove it with `./install.sh --uninstall`.
 
 | Command | What it does |
 | --- | --- |
-| `aft start <media> [--loop] [--no-move] [--monitor]` | Create the virtual mic, make it the default source, move running capture streams to it, and play. `--loop` repeats until stopped. `--no-move` changes only the default source. `--monitor` also plays the audio on your speakers. |
+| `aft start <media> [options]` | Create the virtual mic, make it the default source, move running capture streams to it, and play. `--loop` repeats until stopped. `--no-move` changes only the default source. `--monitor` also plays the audio on your speakers. `--from 1:30` starts part way in (not with `--loop`), `--volume 0.5` or `-6dB` sets the gain, and `--speed 1.5` changes speed (0.5 to 4) without changing pitch. |
 | `aft stop` | Restore every stream and the default source, then remove the virtual devices. It also repairs leftovers from a crash. |
 | `aft toggle [<media>]` | Stop if active, start otherwise. Uses `AFT_MEDIA` when no media is given. Bind this to a key. |
+| `aft pause [--toggle]`, `aft resume` | Pause and continue. Apps keep the mic and hear silence while paused. |
+| `aft doctor` | Check the tools, the ffmpeg build and the audio server, and say what is missing. |
 | `aft status [--json]` | Report `active`, `inactive` or `stale`. |
 | `aft extract <media> [out]` | Save the audio track. It copies the stream when it can (for example AAC → `.m4a`, Opus → `.opus`) and re-encodes to Opus only when copying fails. |
 | `aft devices [--all]` | List capture sources. `*` marks the default. `--all` includes monitors. |
@@ -72,6 +74,7 @@ AFT_MEDIA=~/Videos/clip.mp4   # default media for `aft toggle`
 AFT_LOOP=0                    # 1 = loop by default
 AFT_NO_MOVE=0                 # 1 = never move running streams
 AFT_MONITOR=0                 # 1 = also play locally
+AFT_VOLUME=                   # gain, for example 0.5 or -6dB
 AFT_NOTIFY=1                  # 0 = no desktop notifications
 AFT_YTDLP=auto                # auto | always | never — resolve http(s) URLs with yt-dlp
 ```
@@ -159,9 +162,17 @@ media player:
 
 ```sh
 shellcheck bin/aft install.sh tests/*.sh tests/mock/*
+tests/gate.sh                             # all of the below plus the improvement ratchet
 tests/run.sh                              # hermetic: mocked pactl/ffmpeg, touches no audio
 AFT_INTEGRATION=1 tests/integration.sh    # real server: plays a tone, records it, asserts non-silence
 ```
+
+## Improvement loop
+
+`tests/gate.sh` measures the axes in [`tests/axes.tsv`](tests/axes.tsv), such as how many audio
+server calls each command makes, and fails if any is worse than on `main`. When one gets better,
+`tests/gate.sh --update` records it as the new floor, so gains are kept. Agents can run the loop
+with the [`improve`](skill/improve/SKILL.md) skill, which also covers improving the gate itself.
 
 ## Agent skill
 

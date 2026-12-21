@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ffmpeg double: records its arguments, then "plays" for $MOCK_FFMPEG_SECONDS.
 set -euo pipefail
+[[ $* == *-devices* ]] && { echo " DE pulse  Pulse audio output"; exit 0; }
 printf '%s\n' "$*" >>"${MOCK_PA:?}/ffmpeg.log"
 [[ ${MOCK_FFMPEG_FAIL:-0} == 1 ]] && { echo "mock ffmpeg: cannot open input" >&2; exit 1; }
 [[ ${MOCK_FFMPEG_STDIN:-0} == 1 ]] && cat >"$MOCK_PA/stdin"

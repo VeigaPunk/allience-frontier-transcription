@@ -45,6 +45,22 @@ fi
 
 "$aft" stop
 
+# Paused: silent but still the default mic. Resumed: audible again.
+level() { # peak of 1 s recorded from aft_mic, in whole dB
+  timeout 1.5 parec -d aft_mic --latency-msec=50 --format=s16le --rate=48000 --channels=2 --raw >"$work/level.raw" || true
+  ffmpeg -nostdin -hide_banner -f s16le -ar 48000 -ac 2 -i "$work/level.raw" -af volumedetect -f null - 2>&1 |
+    sed -n 's/.*max_volume: \(-\{0,1\}[0-9]*\).*/\1/p'
+}
+if command -v parec >/dev/null; then
+  "$aft" start "$work/tone.wav" --no-move --loop --volume -6dB --speed 1.5
+  "$aft" pause; sleep 1; paused=$(level)
+  "$aft" resume; sleep 0.5; resumed=$(level)
+  echo "paused: ${paused:-none} dB, resumed: ${resumed:-none} dB"
+  [[ -n $paused && $paused -lt -80 ]] || { echo "FAIL: not silent while paused" >&2; exit 1; }
+  [[ -n $resumed && $resumed -gt -35 && $resumed -lt -24 ]] || { echo "FAIL: wrong level after resume" >&2; exit 1; }
+  "$aft" stop
+fi
+
 # Same tone through stdin: the player must really receive the pipe.
 "$aft" start - --no-move <"$work/tone.wav"
 sleep 1

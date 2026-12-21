@@ -19,7 +19,7 @@ metadata:
 
 # AFT — Allience Frontier Transcription
 
-`aft` (v0.1.0) is a small Bash CLI that plays any media in real time into a virtual microphone
+`aft` (v0.2.0) is a small Bash CLI that plays any media in real time into a virtual microphone
 (`aft_mic`, displayed as **AFT Microphone**) through a null sink plus a remap source. Running
 capture streams are moved to it and restored when media ends or `aft stop` runs.
 
@@ -37,7 +37,7 @@ capture streams are moved to it and restored when media ends or `aft stop` runs.
 ```bash
 # Read-only checks; always run these before acting
 command -v aft || ls -l ~/.local/bin/aft
-aft --version                 # -> aft 0.1.0
+aft --version                 # -> aft 0.2.0
 command -v bash pactl ffmpeg ffprobe flock yt-dlp notify-send
 pactl info >/dev/null         # confirms PulseAudio or PipeWire pipewire-pulse is reachable
 aft status; echo $?           # 0=active, 3=inactive/stale, 5=pactl missing
@@ -73,9 +73,12 @@ The repo checkout also works directly as `./bin/aft ...` without installing.
 ## Commands
 
 ```text
-aft start <media> [--loop] [--no-move] [--monitor]
+aft start <media> [--loop] [--no-move] [--monitor] [--from T] [--volume V] [--speed N]
 aft stop
-aft toggle [<media>] [--loop] [--no-move] [--monitor]
+aft toggle [<media>] [same options]
+aft pause [--toggle]
+aft resume
+aft doctor
 aft status [--json]
 aft extract <media> [out]
 aft devices [--all]
@@ -94,6 +97,9 @@ streams to it, and starts a supervisor that restores everything when the media e
 - `--loop`: repeat until `aft stop`. Not allowed with stdin `-` (exits 2).
 - `--no-move`: do not move running capture streams; only switch the default source.
 - `--monitor`: also play the audio on the default output so the user can hear it.
+- `--from T`: start at seconds or `[HH:]MM:SS`; exits 2 together with `--loop`.
+- `--volume V`: a factor (`0.5`) or decibels (`-6dB`); `AFT_VOLUME` sets the default.
+- `--speed N`: 0.5 to 4, pitch kept.
 - Flags may appear before or after `<media>`; `--` ends option parsing. Only one media argument.
 - Refuses to start if already active (exit 1); stale leftovers from a crash are repaired
   automatically first.
@@ -130,6 +136,16 @@ when no media is given. Intended for a keybinding (e.g. Pause):
 - **KDE**: `install -Dm644 integrations/aft-toggle.desktop ~/.local/share/applications/aft-toggle.desktop`,
   then bind **AFT toggle** to Pause.
 
+### pause, resume
+
+Suspend and continue the player. `aft_mic` stays in place, so apps hear silence. `pause --toggle`
+suits one hotkey. Exit 3 when nothing is active. `stop` works while paused.
+
+### doctor
+
+Read-only check of tools, ffmpeg's pulse output, the server and stale state. Exits 0 when healthy,
+5 when a required tool is missing, 1 for no server or stale state. Run it first when something fails.
+
 ### status
 
 Prints `state: active|stale|inactive`, recorded media, player pid (when active), and default
@@ -140,7 +156,7 @@ stale exits 3.
 - `stale`: leftover state directory or AFT modules without a live player (repair with
   `aft stop`, or just `aft toggle`).
 - `inactive`: nothing loaded.
-- `--json` prints one line with keys `state`, `media`, `player_pid`, `source` (always
+- `--json` prints one line with keys `state`, `paused` (boolean), `media`, `player_pid`, `source` (always
   `aft_mic`), `default_source`, `version`; missing values are `null`.
 
 ### extract
@@ -176,6 +192,7 @@ malformed lines warn and are ignored. Environment variables override the config 
 | `AFT_LOOP` | `1`/truthy → loop by default |
 | `AFT_NO_MOVE` | `1`/truthy → never move running capture streams by default |
 | `AFT_MONITOR` | `1`/truthy → also play locally by default |
+| `AFT_VOLUME` | Default gain, such as `0.5` or `-6dB` |
 | `AFT_NOTIFY` | `1`/truthy (default) → desktop notifications; `0` disables (silent no-op without `notify-send`) |
 | `AFT_YTDLP` | `auto` (default): try yt-dlp for `http(s)://` URLs if installed, else pass URL to ffmpeg; `always`: if yt-dlp is installed and fails, exit 6; `never`: skip yt-dlp |
 
@@ -243,8 +260,8 @@ the command and confirm the media has an audio track (`aft extract <media> <scra
 - `status --json` always reports `"source":"aft_mic"` and may include `media`/`player_pid` from
   stale state even when `state` is not `active`; trust `state` and the exit code.
 - Exit 75 is normal during key repeat or overlapping commands; retry after the active command
-  finishes. Only `start`, `stop`, and `toggle` take the lock; `status`, `devices`, and `extract`
-  do not.
+  finishes. Only `start`, `stop`, `toggle`, `pause` and `resume` take the lock;
+  the read-only commands and `extract` do not.
 - Do not run `start`/`stop`/`toggle` on a live machine merely to test: they change the default
   source and reroute running capture streams. Hermetic tests use mocked tools:
   `tests/run.sh`; real-server test: `AFT_INTEGRATION=1 tests/integration.sh`.
