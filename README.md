@@ -206,6 +206,18 @@ with the [`improve`](skill/improve/SKILL.md) skill, which also covers improving 
 
 ## Agent skill
 
+In Claude Code on Linux, install `aft` as a plugin. It puts the `aft` command on Claude's path and
+adds a skill that teaches Claude to use it:
+
+```
+/plugin marketplace add VeigaPunk/ds4cc-marketplace
+/plugin install allience-frontier-transcription@ds4cc
+```
+
+The [requirements](#quick-start) still apply. The plugin has no hooks or servers and collects no
+data; it uses the network only for a URL that you play. For `aft` in your own shell or on a hotkey,
+use `./install.sh` as well.
+
 An OMP/Skillshare skill package for agents lives in [`skill/aft/`](skill/aft/SKILL.md) (`@veigapunk/aft`).
 
 ## License
