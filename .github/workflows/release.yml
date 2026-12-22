@@ -1,0 +1,106 @@
+# Publish aft to npm and GitHub Releases. A run is a dry run unless both boxes are ticked:
+# it packs the package, installs it and runs it, and sends nothing.
+# One-time setup: the Releasing section of README.md.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      execute:
+        description: "Publish for real (a dry run otherwise)"
+        type: boolean
+        default: false
+      "yes":
+        description: "Yes, I mean it: a version on npm can never be replaced"
+        type: boolean
+        default: false
+  pull_request:
+    paths: [package.json, bin/aft, .github/workflows/release.yml]
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Both boxes or none
+        if: inputs.execute != inputs.yes
+        run: echo "::error::A live run needs both execute and yes."; exit 2
+      - name: Read the version
+        id: version
+        run: |
+          version=$(jq -r .version package.json)
+          [ "$(bin/aft --version)" = "aft $version" ] || { echo "::error::package.json and bin/aft disagree on the version."; exit 1; }
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Only a new version on main goes live
+        if: inputs.execute
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Run this from main."; exit 2; }
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::v$VERSION is already released. Raise the version in bin/aft and package.json."
+            exit 1
+          fi
+      - name: Pack, install and run
+        run: |
+          mkdir dist && npm pack --pack-destination dist
+          npm install --global --prefix "$RUNNER_TEMP/npm" ./dist/*.tgz
+          "$RUNNER_TEMP/npm/bin/aft" --version
+      - name: Summary
+        env:
+          LIVE: ${{ inputs.execute && 'publishing' || 'dry run, nothing sent' }}
+        run: |
+          { echo "### ${{ steps.version.outputs.version }}: $LIVE"
+            echo '```'; (cd dist && sha256sum ./*); tar -tzf dist/*.tgz; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  npm:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.execute && inputs.yes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      id-token: write   # trusted publishing: no npm token is stored anywhere
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      # Staged: it goes public when a maintainer approves it on npmjs.com with 2FA.
+      - run: npx --yes npm@12 stage publish ./dist/*.tgz
+
+  github:
+    needs: [build, npm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.build.outputs.version }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "aft $TAG" --generate-notes
