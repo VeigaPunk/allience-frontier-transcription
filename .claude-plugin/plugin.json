@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "allience-frontier-transcription",
+  "displayName": "Allience Frontier Transcription",
+  "version": "0.2.0",
+  "description": "Play any media into a virtual microphone on Linux, for speech-to-text tools and calls that only accept live input. Includes the aft command and a skill that teaches Claude to use it.",
+  "author": {
+    "name": "VeigaPunk",
+    "url": "https://github.com/VeigaPunk"
+  },
+  "homepage": "https://github.com/VeigaPunk/allience-frontier-transcription",
+  "repository": "https://github.com/VeigaPunk/allience-frontier-transcription",
+  "license": "MIT",
+  "keywords": [
+    "audio",
+    "virtual-microphone",
+    "transcription",
+    "pipewire",
+    "pulseaudio",
+    "linux"
+  ],
+  "documentationUrl": "https://github.com/VeigaPunk/allience-frontier-transcription#readme",
+  "supportUrl": "https://github.com/VeigaPunk/allience-frontier-transcription/issues",
+  "skills": "./skill/aft"
+}
