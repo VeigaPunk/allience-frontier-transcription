@@ -180,6 +180,23 @@ AFT_INTEGRATION=1 tests/integration.sh                           # your own sess
 
 Scratch files go to `$TMPDIR`, or to `~/.cache` when it is not set.
 
+## Releasing
+
+The [release workflow](.github/workflows/release.yml) publishes to npm and GitHub Releases. It is a
+dry run unless you tick both **execute** and **yes**: it packs `aft`, installs it, runs it and stops.
+The npm package is `allience-frontier-transcription`, because `aft` is taken there. The command is
+still `aft`.
+
+Once, with npm 12 and an npm account that has 2FA:
+
+1. `npm login`, then `npm stage publish` in this directory, and approve it on npmjs.com. npm needs the
+   package to exist before a workflow can be trusted with it.
+2. Create an environment named `npm` in the repository settings.
+3. `npm trust github allience-frontier-transcription --file release.yml --repo VeigaPunk/allience-frontier-transcription --env npm --allow-stage-publish`
+
+Each release: raise the version in `bin/aft` and `package.json`, merge it, run the workflow from `main`
+once dry and once with both boxes ticked, then approve the staged version on npmjs.com.
+
 ## Improvement loop
 
 `tests/gate.sh` measures the axes in [`tests/axes.tsv`](tests/axes.tsv), such as how many audio

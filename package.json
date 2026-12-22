@@ -1,0 +1,16 @@
+{
+  "name": "allience-frontier-transcription",
+  "version": "0.2.0",
+  "description": "Play the audio of any media into a virtual microphone on Linux (PipeWire or PulseAudio)",
+  "keywords": ["audio", "pipewire", "pulseaudio", "virtual-microphone", "transcription", "ffmpeg"],
+  "homepage": "https://github.com/VeigaPunk/allience-frontier-transcription#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VeigaPunk/allience-frontier-transcription.git"
+  },
+  "license": "MIT",
+  "author": "VeigaPunk",
+  "os": ["linux"],
+  "bin": { "aft": "bin/aft" },
+  "files": ["bin/aft", "integrations/", "skill/aft/"]
+}
