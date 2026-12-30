@@ -190,6 +190,14 @@ Lists capture sources as `<mark> <index> <name>`, `*` marking the current defaul
 `(aft)` appended to `aft_mic`. `.monitor` sources are hidden unless `--all` is passed. `--json` prints
 one line with `default_source`, `sources` (list of `index`, `name`, `default`) and `version`.
 
+### aft-subtitle
+
+`bin/aft-subtitle <video> [--language ja] [--burn] [--margin N]` (repo checkout; needs `uv` and `parec`) records
+the video from `aft_mic`, transcribes it, drafts English and muxes both tracks. Results are in `<video>.aft/`:
+`heard.wav`, `native.srt`, `english.srt`, `subtitled.mp4`, and `burned.mp4` with `--burn`. Existing files are kept,
+so review the two `.srt` files (compare with any text in the picture; Whisper drops short lines), edit them and run
+the same command again. It takes the length of the video plus the time Whisper needs.
+
 ## Configuration and environment
 
 Config file: `${XDG_CONFIG_HOME:-~/.config}/aft/config` (override path with `AFT_CONFIG`).

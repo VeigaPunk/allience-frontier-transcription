@@ -11,6 +11,6 @@
   "license": "MIT",
   "author": "VeigaPunk",
   "os": ["linux"],
-  "bin": { "aft": "bin/aft" },
-  "files": ["bin/aft", "integrations/", "skill/aft/"]
+  "bin": { "aft": "bin/aft", "aft-subtitle": "bin/aft-subtitle" },
+  "files": ["bin/aft", "bin/aft-subtitle", "integrations/", "skill/aft/"]
 }
