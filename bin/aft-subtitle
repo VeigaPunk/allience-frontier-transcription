@@ -1,0 +1,311 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["faster-whisper>=1.1", "numpy"]
+# ///
+# aft-subtitle — subtitle a video by letting speech-to-text listen to it through aft.
+# SPDX-License-Identifier: MIT
+"""Subtitle a local video through the AFT microphone.
+
+  1 listen      aft plays the media into aft_mic; a recorder hears it   -> heard.wav
+  2 transcribe  Whisper writes down the spoken language                 -> native.srt
+  3 translate   Whisper drafts English (or give --english FILE)         -> english.srt
+  4 mux         both tracks go into the video, English on by default    -> subtitled.mp4
+
+Each step writes one file into the work directory and is skipped when that file is
+there. So to correct a step, edit its file and run the same command again: the video
+is always rebuilt from the current native.srt and english.srt.
+"""
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+import wave
+from pathlib import Path
+
+RATE = 16000
+LEAD = 2.0  # silence before the media, so the recorder is running when it starts
+# and 3 s after it (apad below), because aft removes the mic before the last buffer is read
+ISO3 = {"ja": "jpn", "zh": "zho", "ko": "kor", "pt": "por", "es": "spa", "fr": "fra", "de": "deu",
+        "it": "ita", "ru": "rus", "ar": "ara", "hi": "hin", "en": "eng"}
+AFT = Path(__file__).resolve().with_name("aft")
+
+
+class Failure(Exception):
+    pass
+
+
+def run(*cmd, **kw):
+    done = subprocess.run([str(c) for c in cmd], stdin=subprocess.DEVNULL, capture_output=True, **kw)
+    if done.returncode:
+        raise Failure(f"{Path(str(cmd[0])).name} failed: {done.stderr.decode(errors='replace').strip()[-600:]}")
+    return done.stdout
+
+
+def say(step, text):
+    print(f"[{step}] {text}", flush=True)
+
+
+def replace(path, write):
+    """Call write(temporary path), then rename, so that a step's file is never half done."""
+    part = path.with_name(f".part-{path.name}")
+    try:
+        write(part)
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- 1 listen ----
+
+def decode(media):
+    import numpy as np
+    raw = run("ffmpeg", "-v", "error", "-i", f"file:{media}", "-map", "0:a:0", "-ac", 1, "-ar", RATE, "-f", "s16le", "-")
+    return np.frombuffer(raw, np.int16)
+
+
+def lag(reference, heard):
+    """Samples by which `heard` trails `reference`, and how alike they are there (0 to 1)."""
+    import numpy as np
+    a, b = reference.astype(np.float64), heard.astype(np.float64)
+    size = 1 << (len(a) + len(b)).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(b, size) * np.conj(np.fft.rfft(a, size)), size)
+    at = int(np.argmax(corr))
+    if at > size // 2:
+        at -= size
+    x, y = a[max(0, -at):], b[max(0, at):]
+    n = min(len(x), len(y))
+    norm = np.linalg.norm(x[:n]) * np.linalg.norm(y[:n])
+    return at, float(x[:n] @ y[:n] / norm) if norm else 0.0
+
+
+def listen(media, out):
+    import numpy as np
+    reference = decode(media)
+    if not reference.any():
+        raise Failure("the audio track is silent")
+    seconds = len(reference) / RATE
+    say("1 listen", f"playing {seconds:.0f} s into aft_mic in real time")
+    feed = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-i", f"file:{media}", "-map", "0:a:0",
+                             "-af", f"adelay={int(LEAD * 1000)}:all=1,apad=pad_dur=3", "-f", "wav", "-"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    recorder, playing = None, False
+    try:
+        # --no-move: only our recorder listens, whatever else is capturing stays put.
+        started = subprocess.run([AFT, "start", "-", "--no-move"], stdin=feed.stdout, stderr=subprocess.PIPE)
+        feed.stdout.close()
+        if started.returncode:
+            raise Failure(f"aft start failed: {started.stderr.decode().strip()}")
+        playing = True
+        raw = out.with_name(".heard.raw")
+        with raw.open("wb") as sink:
+            recorder = subprocess.Popen(["parec", "-d", "aft_mic", "--raw", "--format=s16le", f"--rate={RATE}",
+                                         "--channels=1", "--latency-msec=50"], stdout=sink)
+            deadline = time.monotonic() + seconds + LEAD + 30
+            while subprocess.run([AFT, "status"], capture_output=True).returncode == 0:
+                if recorder.poll() is not None and time.monotonic() < deadline - 32:
+                    raise Failure("the recorder stopped early")
+                if time.monotonic() > deadline:
+                    raise Failure("aft did not finish in time")
+                time.sleep(0.5)
+    finally:
+        if recorder:
+            recorder.terminate()
+            recorder.wait()
+        feed.kill()
+        feed.wait()
+        if playing:  # never stop a session that someone else started
+            subprocess.run([AFT, "stop"], capture_output=True)  # exit 3 when it already restored itself
+    data = raw.read_bytes()
+    raw.unlink()
+    heard = np.frombuffer(data[:len(data) // 2 * 2], np.int16)
+    # The recorder and the player start at different moments. Line the recording up with
+    # the media, so that a time in heard.wav is the same time in the video.
+    at, alike = lag(reference, heard)
+    aligned = np.zeros(len(reference), np.int16)
+    src, dst = max(0, at), max(0, -at)
+    piece = heard[src:src + len(reference) - dst]
+    if alike < 0.8 or len(piece) < len(reference) - RATE // 4:
+        raise Failure(f"the recording does not match the media: heard {len(piece) / RATE:.1f} of {seconds:.1f} s, "
+                      f"similarity {alike:.2f}")
+    aligned[dst:dst + len(piece)] = piece
+
+    def write(part):
+        with wave.open(str(part), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes(aligned.tobytes())
+    replace(out, write)
+    say("1 listen", f"heard {len(piece) / RATE:.1f} s, similarity to the source {alike:.3f}, shifted {at / RATE:.3f} s")
+
+
+# ------------------------------------------------------- 2, 3 speech to text ----
+
+def cues(segments, longest=6.0, pause=0.7):
+    """Group words into cues: break at the end of a sentence, at a pause and at `longest`."""
+    out, words = [], []
+
+    def flush():
+        text = "".join(w.word for w in words).strip()
+        if text:
+            out.append((words[0].start, words[-1].end, text))
+        words.clear()
+    for segment in segments:
+        for w in segment.words or []:
+            if words and (w.start - words[-1].end > pause or w.end - words[0].start > longest):
+                flush()
+            words.append(w)
+            if w.word.rstrip()[-1:] in tuple("。？！?!."):
+                flush()
+        flush()
+    return out
+
+
+def whisper(heard, task, model, language):
+    import numpy as np
+    from faster_whisper import WhisperModel
+    with wave.open(str(heard)) as w:
+        audio = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768
+    segments, info = WhisperModel(model, compute_type="int8").transcribe(
+        audio, task=task, language=language, word_timestamps=True, condition_on_previous_text=False)
+    return cues(segments), info
+
+
+def stamp(t):
+    ms = round(t * 1000)
+    return f"{ms // 3600000:02}:{ms // 60000 % 60:02}:{ms // 1000 % 60:02},{ms % 1000:03}"
+
+
+def write_srt(path, items):
+    text = "".join(f"{i}\n{stamp(a)} --> {stamp(b)}\n{t}\n\n" for i, (a, b, t) in enumerate(items, 1))
+    replace(path, lambda part: part.write_text(text, encoding="utf-8"))
+
+
+TIME = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{3})\s*-->\s*(\d+):(\d\d):(\d\d)[,.](\d{3})")
+
+
+def read_srt(path):
+    """Read a subtitle file and refuse one that a player would show wrongly."""
+    items = []
+    for block in re.split(r"\n\s*\n", path.read_text(encoding="utf-8-sig").replace("\r\n", "\n").strip()):
+        lines = block.split("\n")
+        row = next((i for i, line in enumerate(lines[:2]) if TIME.search(line)), None)
+        if row is None or not "".join(lines[row + 1:]).strip():
+            raise Failure(f"{path.name}: not a subtitle: {block[:60]!r}")
+        n = [int(x) for x in TIME.search(lines[row]).groups()]
+        a, b = ((h * 60 + m) * 60 + s + ms / 1000 for h, m, s, ms in (n[:4], n[4:]))
+        if b <= a or (items and a < items[-1][1] - 0.001):
+            raise Failure(f"{path.name}: bad or overlapping time at {stamp(a)}")
+        items.append((a, b, "\n".join(lines[row + 1:])))
+    return items
+
+
+# ------------------------------------------------------------------- 4 mux ----
+
+def mux(media, native, english, language, out):
+    kept = json.loads(run("ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "json", f"file:{media}"))
+    if not any(s["codec_type"] == "video" for s in kept["streams"]):
+        raise Failure("the media has no video track to put subtitles on")
+    codec = {".mp4": "mov_text", ".m4v": "mov_text", ".mov": "mov_text", ".mkv": "srt"}.get(out.suffix.lower())
+    if not codec:
+        raise Failure(f"cannot put subtitles in a {out.suffix or 'nameless'} file; use .mp4, .mov or .mkv")
+    tracks = [(english, "eng", "English")]
+    if language != "en":
+        tracks.append((native, ISO3.get(language, "und"), f"Original ({language})"))
+    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", f"file:{media}"]
+    for path, _, _ in tracks:
+        cmd += ["-i", f"file:{path}"]
+    cmd += ["-map", "0:v:0", "-map", "0:a"]
+    for i, (_, code, title) in enumerate(tracks):
+        cmd += ["-map", f"{i + 1}:0", f"-metadata:s:s:{i}", f"language={code}", f"-metadata:s:s:{i}", f"title={title}",
+                f"-metadata:s:s:{i}", f"handler_name={title}", f"-disposition:s:{i}", "0" if i else "default"]
+    replace(out, lambda part: run(*cmd, "-c", "copy", "-c:s", codec, f"file:{part}"))
+
+
+def burn(media, english, out, margin):
+    # Work beside the subtitles, so that no path needs escaping inside the filter.
+    style = f"Fontname=DejaVu Sans,Fontsize=15,Bold=1,Outline=1.4,Shadow=0,MarginV={margin}"
+    replace(out, lambda part: run(
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", f"file:{media.resolve()}", "-map", "0:v:0", "-map", "0:a",
+        "-vf", f"subtitles={english.name}:force_style='{style}'", "-c:v", "libx264", "-crf", 18,
+        "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", f"file:{part.resolve()}", cwd=english.parent))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="aft-subtitle", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("media", type=Path, help="local video file")
+    p.add_argument("--work", type=Path, help="work directory (default: <media name>.aft beside the media)")
+    p.add_argument("--language", help="spoken language, such as ja (default: detect)")
+    p.add_argument("--model", default="large-v3", help="Whisper model (default: %(default)s)")
+    p.add_argument("--native", type=Path, help="use this reviewed transcript instead of step 2")
+    p.add_argument("--english", type=Path, help="use this reviewed translation instead of step 3")
+    p.add_argument("--burn", action="store_true", help="also write burned.mp4 with English drawn into the picture")
+    p.add_argument("--margin", type=int, default=14,
+                   help="height of the burned text above the bottom edge, out of 288 (default: %(default)s)")
+    a = p.parse_args()
+    if not a.media.is_file():
+        p.error(f"media not found: {a.media}")
+    for tool in ("ffmpeg", "ffprobe", "parec"):
+        if not shutil.which(tool):
+            raise Failure(f"missing dependency: {tool}")
+    work = a.work or a.media.with_name(a.media.stem + ".aft")
+    work.mkdir(parents=True, exist_ok=True)
+    heard, native, english, meta = (work / n for n in ("heard.wav", "native.srt", "english.srt", "language"))
+
+    for given, path in ((a.native, native), (a.english, english)):
+        if given:
+            items = read_srt(given)
+            write_srt(path, items)
+            say(path.stem, f"using {given} ({len(items)} cues)")
+    if a.native:
+        if not (a.language or meta.exists()):
+            p.error("--native needs --language")
+    if a.language:
+        meta.write_text(a.language)
+
+    if heard.exists():
+        say("1 listen", "kept heard.wav")
+    elif not (native.exists() and english.exists()):
+        listen(a.media, heard)
+    if native.exists():
+        say("2 transcribe", "kept native.srt")
+    else:
+        found, info = whisper(heard, "transcribe", a.model, a.language)
+        if not found:
+            raise Failure("no speech was recognised")
+        meta.write_text(info.language)
+        write_srt(native, found)
+        say("2 transcribe", f"{info.language} ({info.language_probability:.0%}), {len(found)} cues")
+    language = meta.read_text().strip() if meta.exists() else "und"
+    if english.exists():
+        say("3 translate", "kept english.srt")
+    elif language == "en":
+        shutil.copyfile(native, english)
+        say("3 translate", "already English")
+    else:
+        found, _ = whisper(heard, "translate", a.model, language)
+        write_srt(english, found)
+        say("3 translate", f"{len(found)} cues drafted; review english.srt and run again")
+    read_srt(native)
+    read_srt(english)
+    out = work / ("subtitled.mkv" if a.media.suffix.lower() in (".mkv", ".webm") else "subtitled.mp4")
+    mux(a.media, native, english, language, out)
+    say("4 mux", str(out))
+    if a.burn:
+        burn(a.media, english, work / "burned.mp4", a.margin)
+        say("4 mux", str(work / "burned.mp4"))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Failure as e:
+        print(f"aft-subtitle: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

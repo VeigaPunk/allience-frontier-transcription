@@ -62,6 +62,27 @@ holds the lock, for example from key repeat).
 
 An unknown option, a repeated option or an extra argument is a usage error (`2`) and changes nothing.
 
+## Subtitle a video
+
+`bin/aft-subtitle` subtitles a local video by letting Whisper listen to it on the AFT microphone:
+
+```sh
+bin/aft-subtitle film.mp4 --burn    # needs uv and parec; the first run downloads the model (3 GB)
+```
+
+| Step | What happens | File in `film.aft/` |
+| --- | --- | --- |
+| 1 listen | `aft` plays the video into `aft_mic` in real time. The recording is lined up with the video. | `heard.wav` |
+| 2 transcribe | Whisper writes the spoken language. | `native.srt` |
+| 3 translate | Whisper drafts the English. | `english.srt` |
+| 4 mux | Both tracks go into the video without re-encoding, English on by default. | `subtitled.mp4` |
+
+A step is skipped when its file is there. Whisper misses short lines and mishears others, so correct
+`native.srt` and `english.srt`, then run the same command again to rebuild the video. `--native FILE` and
+`--english FILE` bring in files made elsewhere. `--burn` also writes `burned.mp4` with the English drawn into the
+picture, for sites that drop subtitle tracks; `--margin` moves it up, for example above subtitles already in the
+picture.
+
 ## Hotkey
 
 Bind **Pause** (or any key) to `aft toggle`. Ready-made snippets are in
@@ -179,6 +200,9 @@ AFT_INTEGRATION=1 tests/integration.sh                           # your own sess
 ```
 
 Scratch files go to `$TMPDIR`, or to `~/.cache` when it is not set.
+
+`tests/subtitle.py` tests `aft-subtitle` and needs Python with numpy, and ffmpeg. With `AFT_INTEGRATION=1` it also
+plays a clip through `aft` and checks that the recording lines up.
 
 ## Releasing
 

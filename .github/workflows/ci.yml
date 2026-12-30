@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install a PulseAudio server and ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y pulseaudio pulseaudio-utils ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y pulseaudio pulseaudio-utils ffmpeg python3-numpy
       - name: Play, record and restore on a real server
         run: |
           export XDG_RUNTIME_DIR=$RUNNER_TEMP/runtime
@@ -38,3 +38,4 @@ jobs:
             -L "module-null-source source_name=mic"
           pactl set-default-source mic
           AFT_INTEGRATION=1 tests/integration.sh
+          AFT_INTEGRATION=1 /usr/bin/python3 tests/subtitle.py
